@@ -200,6 +200,24 @@ Tekan Enter sesudah menempel perintah ini, lalu biarkan bot bekerja sendiri samp
 
 Klaim harian paper asset dikerjakan terpisah dari Main Account; hasil klaim bisa ditransfer berkala ke subaccount untuk menopang ekuitas bot. Browser tidak diperlukan untuk operasi bot.
 
+## Kenapa versi pertama hanya BTC-USDT
+
+Bot versi pertama ini sengaja hanya mengerjakan satu pair, **BTC-USDT**. Itu titik mulai, bukan tujuan akhir.
+
+Alasannya: mekaniknya harus terbukti aman dulu sebelum diperluas — gerbang preview dua sisi, requote dengan membatalkan order sendiri, dead-man switch, dan cleanup saat sesi berhenti. Satu pair berarti satu inventaris dua sisi (USDT untuk bid, BTC untuk ask), jadi saat ada yang salah, penyebabnya mudah diaudit: saldo, order, dan fill semuanya menunjuk ke satu pasar yang sama. Menambah pair sebelum mekanik itu terbukti hanya memperbanyak tempat kesalahan bisa bersembunyi.
+
+Jangan berhenti di satu pair. Satu pair membuat seluruh risiko inventaris menumpuk di satu aset: kalau sisi jual terus ter-fill, inventaris BTC terkuras dan sesi tidak bisa lagi quoting dua sisi sampai inventaris diseimbangkan ulang. Volume juga hanya datang dari satu orderbook.
+
+Peta jalan pengembangannya adalah multi-pair dengan alokasi ekuitas:
+
+- **BTC 50%**
+- **SOL 12,5%**
+- **ETH 12,5%**
+- **XRP 12,5%**
+- **BONK 12,5%**
+
+Setiap pair memegang inventaris dua sisinya sendiri di dalam anggaran bersama dari ekuitas subaccount, sehingga satu aset yang terkuras tidak menghentikan pair lain dan volume tersebar ke beberapa orderbook. Naik ke tahap itu hanya sesudah sesi satu pair terbukti bersih berulang kali — bukan sebagai langkah pertama.
+
 ## Parameter bot
 
 - `--symbol` — pair, default `BTC-USDT`.
@@ -220,11 +238,15 @@ Naikkan parameter bertahap sesudah sesi kecil terbukti bersih. Notional besar de
 - **HTTP 403 dari API** — bot dijalankan dari IP datacenter/VPS. Pindahkan ke HP atau koneksi rumahan.
 - **Mengedit key yang salah** — key Main dan key bot punya Key ID berbeda dan izin yang sengaja berbeda. Selalu cocokkan Key ID di layar sebelum mengubah izin.
 - **Sesi berhenti karena 5 error** — baca baris error terakhir di output; penyebab tersering inventaris satu sisi habis. Top-up inventaris atau kecilkan `--notional`.
+- **`skip ... insufficient available` di tengah sesi** — bukan error fatal. Pembatalan order lama di server tidak seketika, jadi saldo order lama bisa masih ter-reserve sesaat saat order pengganti dipasang. Bot menunggu konfirmasi cancel selesai sebelum memasang pengganti, dan bila satu sisi tetap ditolak `INSUFFICIENT_FUNDS`, sisi itu dilewati satu siklus sementara sisi lain tetap quoting. Sesi yang sehat berakhir karena batas menit/jumlah order, bukan karena error ini.
+- **`cancel warning: ORDER_ALREADY_TERMINAL`** — jinak. Ordernya keburu fill (atau berakhir) sebelum perintah cancel sampai; itu tanda fill aktif, bukan kerusakan.
+- **Transaksi bot tidak terlihat di Activity** — fill spot tidak tampil di tab Activity. Buka tab **Orders** dengan pemilih akun diarahkan ke subaccount bot; di sanalah riwayat order dan fill bot berada.
+- **Preview SELL tidak admissible saat start** — inventaris aset dasar terlalu tipis untuk satu order jual. Bot menolak start dalam keadaan pincang; seimbangkan inventaris dulu (beli aset dasar secukupnya lewat Langkah 9), baru jalankan sesi.
 - **Order menggantung sesudah proses mati** — dead-man switch membatalkannya dalam 60 detik. Verifikasi dengan perintah `orders` di Langkah 12.
 
 ## Catatan risiko
 
 - Ini testnet: paper asset tidak bernilai uang. Jangan pernah memakai pola ini dengan dana asli tanpa memahami seluruh risikonya.
 - Fee maker menggerus ekuitas sebanding volume; sesi panjang dengan spread rapat mempercepat gerusan itu.
-- Inventaris bisa menumpuk di satu sisi saat harga bergerak satu arah; bot versi ini berhenti pada error beruntun, bukan menyeimbangkan inventaris sendiri.
+- Inventaris bisa menumpuk di satu sisi saat harga bergerak satu arah; bot versi ini melewati sisi yang kehabisan saldo dan tetap quoting sisi lain, tapi tidak menyeimbangkan inventaris sendiri — rebalance tetap keputusan dan tindakanmu.
 - Private key di HP adalah satu-satunya salinan. Kalau file `~/.bot-private-key` hilang, key harus dicabut di UI dan keypair baru dibuat dari Langkah 3.

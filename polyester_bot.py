@@ -462,6 +462,19 @@ def cancel_own(symbol):
     return n
 
 
+def wait_own_cleared(symbol, timeout_sec=8.0):
+    """Poll until no mm- orders remain open, so reserved balance from
+    cancelled orders is released before replacements are placed."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        remaining = [o for o in open_orders(symbol)
+                     if str(o.get("clientOrderId", "")).startswith("mm-")]
+        if not remaining:
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def cmd_selftest(_args):
     # RFC 8032 test vector 1
     # Signing core is the proven polyester_sign core (RFC 8032 vector checked
@@ -549,6 +562,9 @@ def cmd_run(args):
             tick = dec(cfg.get("tickSize", "0.01"))
             buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
             cancel_own(args.symbol)
+            if not wait_own_cleared(args.symbol):
+                print("cancel still settling; quoting anyway, "
+                      "insufficient-funds side will be skipped.")
             for side, price in (("BUY", buy_p), ("SELL", sell_p)):
                 qty = size_qty(args.notional, price, cfg)
                 if not qty or placed >= args.max_orders:
@@ -563,8 +579,12 @@ def cmd_run(args):
                     print(f"placed {side} {fmt(qty)} @ {fmt(price)} "
                           f"orderId={res.get('orderId')}")
                 except ApiError as e:
-                    errors += 1
-                    print(f"place {side} rejected: {e}")
+                    if "INSUFFICIENT_FUNDS" in str(e):
+                        print(f"skip {side}: insufficient available "
+                              f"(reserve lag or inventory); other side continues.")
+                    else:
+                        errors += 1
+                        print(f"place {side} rejected: {e}")
                 except UnknownOutcome as e:
                     print(f"{e}; reconciling, not retrying this order.")
                     open_orders(args.symbol)
