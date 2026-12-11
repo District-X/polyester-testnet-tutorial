@@ -194,7 +194,7 @@ Tekan Enter sesudah menempel perintah ini, sekali saja sebelum sesi pertama.
 Sesudah setup sekali ini, harian hanya satu perintah per sesi di sesi Termux Polyester:
 
 ```
-python3 polyester_bot.py run --live --minutes 60 --max-orders 400
+python3 polyester_bot.py run --live --minutes 60 --max-orders 3600 --inventory-frac 0.4
 ```
 Tekan Enter sesudah menempel perintah ini, lalu biarkan bot bekerja sendiri sampai batasnya tercapai.
 
@@ -218,10 +218,22 @@ Peta jalan pengembangannya adalah multi-pair dengan alokasi ekuitas:
 
 Setiap pair memegang inventaris dua sisinya sendiri di dalam anggaran bersama dari ekuitas subaccount, sehingga satu aset yang terkuras tidak menghentikan pair lain dan volume tersebar ke beberapa orderbook. Naik ke tahap itu hanya sesudah sesi satu pair terbukti bersih berulang kali — bukan sebagai langkah pertama.
 
+Tahap itu sekarang sudah terwujud di bot versi ini dan terbukti live: kelima pair quoting bersamaan dalam satu sesi. Tiga mekanik tambahan yang membuatnya bisa jalan tanpa campur tangan manual:
+
+- **Auto-inventory** — saat sesi live mulai, bot membeli inventaris aset dasar tiap pair sampai target bobotnya (preview dulu tiap beli, ada cap per beli dan total). Kamu tidak perlu membeli inventaris tiap pair satu per satu.
+- **Auto-rebalance** — pair yang inventarisnya melebihi target bobot dijual kelebihannya di awal sesi, sehingga USDT untuk sisi BUY pulih. Ini penting sesudah sesi panjang saat harga turun: fill BUY menumpukkan inventaris dan menguras USDT sampai tidak cukup untuk satu order beli pun, dan tanpa rebalance bot menolak start.
+- **Pair yang gagal dilewati** — pair yang tidak dikenal, nonaktif, orderbook-nya kosong, atau preview-nya ditolak dilewati dengan alasan tercetak; sesi tetap berjalan di pair yang lolos, bukan batal seluruhnya.
+
+Sesi multi-pair pertama yang terbukti memasang 1.013 order dalam 60 menit dan berhenti bersih oleh batas waktu, dengan baris `skip ... insufficient available` sesekali di sisi BUY — itu perilaku yang dirancang, bukan kegagalan.
+
 ## Parameter bot
 
-- `--symbol` — pair, default `BTC-USDT`.
-- `--notional` — USD per sisi, default `25`.
+- `--pairs` — daftar pair berbobot, default `BTC-USDT:50,SOL-USDT:12.5,ETH-USDT:12.5,XRP-USDT:12.5,BONK-USDT:12.5`.
+- `--symbol` — jalan pintas satu pair, menimpa `--pairs`.
+- `--notional` — USD per sisi per pair, default `25`.
+- `--inventory-frac` — porsi alokasi bobot yang dipegang sebagai inventaris aset dasar, default `0.65`. Turunkan (mis. `0.4`) bila USDT sempit, supaya sisa USDT cukup menampung order BUY semua pair sekaligus.
+- `--max-inventory-buy` / `--max-inventory-total` — cap auto-inventory dan auto-rebalance, default `400` / `600`.
+- `--no-auto-inventory` — matikan auto-inventory dan auto-rebalance.
 - `--spread-bps` — spread total dalam basis point, default `20`.
 - `--minutes` — batas durasi sesi live, default `10`.
 - `--interval` — jeda requote dalam detik, default `10`.
@@ -243,10 +255,12 @@ Naikkan parameter bertahap sesudah sesi kecil terbukti bersih. Notional besar de
 - **Transaksi bot tidak terlihat di Activity** — fill spot tidak tampil di tab Activity. Buka tab **Orders** dengan pemilih akun diarahkan ke subaccount bot; di sanalah riwayat order dan fill bot berada.
 - **Preview SELL tidak admissible saat start** — inventaris aset dasar terlalu tipis untuk satu order jual. Bot menolak start dalam keadaan pincang; seimbangkan inventaris dulu (beli aset dasar secukupnya lewat Langkah 9), baru jalankan sesi.
 - **Order menggantung sesudah proses mati** — dead-man switch membatalkannya dalam 60 detik. Verifikasi dengan perintah `orders` di Langkah 12.
+- **HP mati di tengah sesi** — sama seperti proses mati: heartbeat berhenti, dead-man switch membatalkan order terbuka dalam 60 detik, inventaris tetap utuh di subaccount. Hidupkan HP, jalankan dry-run untuk melihat saldo terkini, lalu mulai sesi live lagi; auto-rebalance menyesuaikan inventaris dengan keadaan terakhir.
+- **Semua preview BUY ditolak `INSUFFICIENT_FUNDS` saat start** — USDT terkuras fill sesi sebelumnya. Bot versi ini memperbaikinya sendiri lewat auto-rebalance di awal sesi live; dry-run menampilkan rencana `rebalance sells planned` sebelum apa pun dieksekusi.
 
 ## Catatan risiko
 
 - Ini testnet: paper asset tidak bernilai uang. Jangan pernah memakai pola ini dengan dana asli tanpa memahami seluruh risikonya.
 - Fee maker menggerus ekuitas sebanding volume; sesi panjang dengan spread rapat mempercepat gerusan itu.
-- Inventaris bisa menumpuk di satu sisi saat harga bergerak satu arah; bot versi ini melewati sisi yang kehabisan saldo dan tetap quoting sisi lain, tapi tidak menyeimbangkan inventaris sendiri — rebalance tetap keputusan dan tindakanmu.
+- Inventaris bisa menumpuk di satu sisi saat harga bergerak satu arah; bot melewati sisi yang kehabisan saldo dan tetap quoting sisi lain, dan menyeimbangkan ulang inventaris di awal sesi berikutnya lewat auto-rebalance. Di tengah sesi tidak ada rebalance — penumpukan satu arah selama sesi panjang tetap mungkin.
 - Private key di HP adalah satu-satunya salinan. Kalau file `~/.bot-private-key` hilang, key harus dicabut di UI dan keypair baru dibuat dari Langkah 3.

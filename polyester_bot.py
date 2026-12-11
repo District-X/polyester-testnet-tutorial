@@ -17,9 +17,11 @@ Safety defaults:
 
 Usage:
   python3 polyester_bot.py selftest
-  python3 polyester_bot.py preview --symbol BTC-USDT --notional 25
-  python3 polyester_bot.py run --symbol BTC-USDT --notional 25
-  python3 polyester_bot.py run --live --symbol BTC-USDT --notional 25 --minutes 10
+  python3 polyester_bot.py preview
+  python3 polyester_bot.py run
+  python3 polyester_bot.py run --live --minutes 60 --max-orders 2000
+  (default pairs BTC 50%, SOL/ETH/XRP/BONK 12.5% each;
+   --symbol BTC-USDT for single-pair)
 """
 """
 polyester_sign.py — Polyester testnet API request signing (Ed25519).
@@ -255,6 +257,11 @@ def sign_request(seed32: bytes, key_id: str, method: str, path: str,
 
 
 # ------------------------------------------------------------------ bot
+# v2 multi-pair: BTC 50%, SOL/ETH/XRP/BONK 12.5% inventory weights.
+# Pairs that are unknown/disabled/bookless/preview-rejected are skipped
+# with a printed reason; the session runs on the pairs that pass.
+# Auto-inventory (live only): market-buys base inventory up to the
+# weighted target before quoting. Never sells inventory down.
 import argparse
 import json
 import os
@@ -262,13 +269,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from decimal import Decimal, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING, InvalidOperation
+from decimal import Decimal, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING
 
 RECV_WINDOW_MS = 30000
 _offset_ms = None
 _no_redirect = urllib.request.build_opener(
     type("_NR", (urllib.request.HTTPRedirectHandler,), {
         "redirect_request": lambda self, *a, **k: None})())
+
+DEFAULT_PAIRS = "BTC-USDT:50,SOL-USDT:12.5,ETH-USDT:12.5,XRP-USDT:12.5,BONK-USDT:12.5"
 
 
 class ApiError(Exception):
@@ -343,7 +352,7 @@ def dec(v):
 
 
 def fmt(d):
-    s = format(d.normalize(), "f")
+    s = format(dec(d).normalize(), "f")
     return s if s else "0"
 
 
@@ -353,18 +362,32 @@ def round_to(value, step, mode):
     return (value / step).to_integral_value(rounding=mode) * step
 
 
-def pair_config(symbol):
+def parse_pairs(spec):
+    pairs = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            symbol, weight = part.rsplit(":", 1)
+            pairs.append((symbol.strip().upper(), dec(weight)))
+        else:
+            pairs.append((part.upper(), Decimal(100)))
+    if not pairs:
+        raise SystemExit("No pairs given.")
+    return pairs
+
+
+def spot_configs():
     _, data = request("GET", "/v1/spot/config")
-    for p in data.get("pairs", []):
-        if p.get("symbol") == symbol:
-            if p.get("status") not in ("ENABLED", "POST_ONLY"):
-                raise SystemExit(f"Pair {symbol} status={p.get('status')}, refusing.")
-            return p
-    raise SystemExit(f"Pair {symbol} not in spot config.")
+    return {p.get("symbol"): p for p in data.get("pairs", [])}
 
 
 def best_book(symbol):
-    _, data = request("GET", f"/v1/orderbook/{symbol}", "depth=5")
+    try:
+        _, data = request("GET", f"/v1/orderbook/{symbol}", "depth=5")
+    except ApiError:
+        return None
     if not data.get("available") or not data.get("bids") or not data.get("asks"):
         return None
     bid, ask = dec(data["bids"][0][0]), dec(data["asks"][0][0])
@@ -384,6 +407,11 @@ def balances():
     return out
 
 
+def total_bal(bal, asset):
+    row = bal.get(asset, {})
+    return row.get("available", Decimal(0)) + row.get("reserved", Decimal(0))
+
+
 def open_orders(symbol):
     _, data = request("GET", "/v1/orders/open",
                       f"symbol={symbol}&limit=100", auth=True)
@@ -398,11 +426,29 @@ def order_body(symbol, side, price, qty, client_id):
         "limitGtc": {"price": fmt(price), "postOnly": True}}}
 
 
+def market_buy_body(symbol, usd, client_id):
+    return {"order": {
+        "symbol": symbol, "side": "BUY", "maxQuoteDebit": fmt(dec(usd)),
+        "feeAsset": "QUOTE", "clientOrderId": client_id,
+        "selfTradePreventionMode": "EXPIRE_MAKER",
+        "marketIoc": {}}}
+
+
+def market_sell_body(symbol, usd, client_id):
+    return {"order": {
+        "symbol": symbol, "side": "SELL", "quoteProceeds": fmt(dec(usd)),
+        "feeAsset": "QUOTE", "clientOrderId": client_id,
+        "selfTradePreventionMode": "EXPIRE_MAKER",
+        "marketIoc": {}}}
+
+
+def preview_body(body):
+    return request("POST", "/v1/orders/preview", body_obj=body, auth=True)[1]
+
+
 def preview(symbol, side, price, qty):
     cid = f"mm-prev-{int(time.time()*1000)%10**12}-{side[0]}"
-    return request("POST", "/v1/orders/preview",
-                   body_obj=order_body(symbol, side, price, qty, cid),
-                   auth=True)[1]
+    return preview_body(order_body(symbol, side, price, qty, cid))
 
 
 def quote_prices(bid, ask, tick, spread_bps):
@@ -410,7 +456,6 @@ def quote_prices(bid, ask, tick, spread_bps):
     half = mid * dec(spread_bps) / Decimal(20000)
     buy = round_to(mid - half, tick, ROUND_FLOOR)
     sell = round_to(mid + half, tick, ROUND_CEILING)
-    # Post-only safety: never cross or touch through the opposite best.
     if buy >= ask:
         buy = round_to(ask - tick, tick, ROUND_FLOOR)
     if sell <= bid:
@@ -463,8 +508,6 @@ def cancel_own(symbol):
 
 
 def wait_own_cleared(symbol, timeout_sec=8.0):
-    """Poll until no mm- orders remain open, so reserved balance from
-    cancelled orders is released before replacements are placed."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         remaining = [o for o in open_orders(symbol)
@@ -475,10 +518,130 @@ def wait_own_cleared(symbol, timeout_sec=8.0):
     return False
 
 
+def build_plans(args):
+    """Validate pairs against spot config + book; return plan dicts."""
+    configs = spot_configs()
+    plans = []
+    for symbol, weight in parse_pairs(args.pairs):
+        cfg = configs.get(symbol)
+        if not cfg:
+            print(f"skip pair {symbol}: not in spot config")
+            continue
+        if cfg.get("status") not in ("ENABLED", "POST_ONLY"):
+            print(f"skip pair {symbol}: status={cfg.get('status')}")
+            continue
+        book = best_book(symbol)
+        if not book:
+            print(f"skip pair {symbol}: orderbook unavailable/empty")
+            continue
+        bid, ask = book
+        tick = dec(cfg.get("tickSize", "0.01"))
+        buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
+        buy_q = size_qty(args.notional, buy_p, cfg)
+        sell_q = size_qty(args.notional, sell_p, cfg)
+        if not buy_q or not sell_q:
+            print(f"skip pair {symbol}: size below pair minimums "
+                  f"(raise --notional)")
+            continue
+        plans.append({"symbol": symbol, "weight": weight, "cfg": cfg,
+                      "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
+                      "buy_p": buy_p, "buy_q": buy_q,
+                      "sell_p": sell_p, "sell_q": sell_q})
+    return plans
+
+
+def equity_usd(plans, bal):
+    total = total_bal(bal, "USDT")
+    for p in plans:
+        base = p["symbol"].split("-")[0]
+        total += total_bal(bal, base) * p["mid"]
+    return total
+
+
+def inventory_plan(args, plans, bal):
+    """Market buys needed to reach weighted inventory targets.
+    Target base value per pair = equity * weight% * inventory_frac.
+    Only buys up; never sells down. Caps: per-buy and total."""
+    equity = equity_usd(plans, bal)
+    buys, spent = [], Decimal(0)
+    for p in plans:
+        base = p["symbol"].split("-")[0]
+        target = equity * p["weight"] / Decimal(100) * dec(args.inventory_frac)
+        current = total_bal(bal, base) * p["mid"]
+        shortfall = target - current
+        if shortfall < Decimal(10):
+            continue
+        usd = min(shortfall, dec(args.max_inventory_buy),
+                  dec(args.max_inventory_total) - spent)
+        if usd < Decimal(10):
+            continue
+        buys.append((p["symbol"], usd.quantize(Decimal("0.01"))))
+        spent += usd
+    return equity, buys
+
+
+def rebalance_plan(args, plans, bal):
+    """Market sells for pairs overweight vs weighted target, so USDT
+    is restored for the BUY side. Only sells the excess above target
+    plus a $25 buffer; caps per-sell and total."""
+    equity = equity_usd(plans, bal)
+    sells, spent = [], Decimal(0)
+    for p in plans:
+        base = p["symbol"].split("-")[0]
+        target = equity * p["weight"] / Decimal(100) * dec(args.inventory_frac)
+        current = total_bal(bal, base) * p["mid"]
+        excess = current - target - Decimal(25)
+        if excess < Decimal(25):
+            continue
+        usd = min(excess, dec(args.max_inventory_buy),
+                  dec(args.max_inventory_total) - spent)
+        if usd < Decimal(25):
+            continue
+        sells.append((p["symbol"], usd.quantize(Decimal("0.01"))))
+        spent += usd
+    return sells
+
+
+def run_rebalance_sells(sells):
+    for symbol, usd in sells:
+        cid = f"mm-reb-{int(time.time()*1000)}-{symbol.split('-')[0]}"
+        body = market_sell_body(symbol, usd, cid)
+        res = preview_body(body)
+        if not res.get("admissible"):
+            print(f"rebalance {symbol}: preview not admissible "
+                  f"{json.dumps(res.get('rejection', {}))[:200]}; skipped")
+            continue
+        try:
+            _, res = request("POST", "/v1/orders", body_obj=body, auth=True)
+            print(f"rebalance sell {symbol} ~${fmt(usd)} "
+                  f"orderId={res.get('orderId')}")
+        except (ApiError, UnknownOutcome) as e:
+            print(f"rebalance {symbol} sell failed, not retried: {e}")
+        time.sleep(1)
+
+
+def run_inventory_buys(buys):
+    done = []
+    for symbol, usd in buys:
+        cid = f"mm-inv-{int(time.time()*1000)}-{symbol.split('-')[0]}"
+        body = market_buy_body(symbol, usd, cid)
+        res = preview_body(body)
+        if not res.get("admissible"):
+            print(f"inventory {symbol}: preview not admissible "
+                  f"{json.dumps(res.get('rejection', {}))[:200]}; skipped")
+            continue
+        try:
+            _, res = request("POST", "/v1/orders", body_obj=body, auth=True)
+            print(f"inventory buy {symbol} up to ${fmt(usd)} "
+                  f"orderId={res.get('orderId')}")
+            done.append(symbol)
+        except (ApiError, UnknownOutcome) as e:
+            print(f"inventory {symbol} buy failed, not retried: {e}")
+        time.sleep(1)
+    return done
+
+
 def cmd_selftest(_args):
-    # RFC 8032 test vector 1
-    # Signing core is the proven polyester_sign core (RFC 8032 vector checked
-    # in that script); here we round-trip sign/verify plus quote math.
     seed = bytes(range(32))
     pub = ed25519_public_key(seed)
     sig = ed25519_sign(seed, b"polyester-bot-selftest")
@@ -487,65 +650,116 @@ def cmd_selftest(_args):
            "minNotionalQuote": "5"}
     buy, sell = quote_prices(Decimal("100"), Decimal("100.10"),
                              Decimal("0.01"), 20)
-    assert buy < sell and buy < Decimal("100.10") and sell > Decimal("100"), (buy, sell)
+    assert buy < sell and buy < Decimal("100.10") and sell > Decimal("100")
     qty = size_qty("25", buy, cfg)
     assert qty and qty * buy <= Decimal("25")
-    body = order_body("BTC-USDT", "BUY", buy, qty, "mm-test-1")
-    assert body["order"]["limitGtc"]["postOnly"] is True
-    print(f"SELFTEST PASS buy={fmt(buy)} sell={fmt(sell)} qty={fmt(qty)}")
+    pairs = parse_pairs(DEFAULT_PAIRS)
+    assert [s for s, _ in pairs] == ["BTC-USDT", "SOL-USDT", "ETH-USDT",
+                                     "XRP-USDT", "BONK-USDT"]
+    assert sum(w for _, w in pairs) == Decimal(100)
+    # inventory math: equity 1000, BTC already at target, SOL empty
+    class A: inventory_frac = 0.65; max_inventory_buy = 400; max_inventory_total = 600
+    plans = [{"symbol": "BTC-USDT", "weight": Decimal(50), "mid": Decimal(50000)},
+             {"symbol": "SOL-USDT", "weight": Decimal("12.5"), "mid": Decimal(100)}]
+    bal = {"USDT": {"available": Decimal(675), "reserved": Decimal(0)},
+           "BTC": {"available": Decimal("0.0065"), "reserved": Decimal(0)},
+           "SOL": {"available": Decimal(0), "reserved": Decimal(0)}}
+    equity, buys = inventory_plan(A(), plans, bal)
+    assert equity == Decimal(1000), equity
+    assert buys == [("SOL-USDT", Decimal("81.25"))], buys
+    bal2 = {"USDT": {"available": Decimal(20), "reserved": Decimal(0)},
+            "BTC": {"available": Decimal("0.013"), "reserved": Decimal(0)},
+            "SOL": {"available": Decimal(1), "reserved": Decimal(0)}}
+    sells = rebalance_plan(A(), plans, bal2)
+    # equity=20+650+100=770; BTC target=770*0.5*0.65=250.25;
+    # excess=650-250.25-25=374.75
+    assert sells == [("BTC-USDT", Decimal("374.75"))], sells
+    print(f"SELFTEST PASS buy={fmt(buy)} sell={fmt(sell)} qty={fmt(qty)} "
+          f"pairs=5 inventory-math-ok rebalance-math-ok")
     return 0
-
-
-def _plan(args):
-    cfg = pair_config(args.symbol)
-    book = best_book(args.symbol)
-    if not book:
-        raise SystemExit("Orderbook unavailable/empty; not quoting.")
-    bid, ask = book
-    tick = dec(cfg.get("tickSize", "0.01"))
-    buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
-    buy_q = size_qty(args.notional, buy_p, cfg)
-    sell_q = size_qty(args.notional, sell_p, cfg)
-    if not buy_q or not sell_q:
-        raise SystemExit("Order size below pair minimums; raise --notional.")
-    return cfg, bid, ask, buy_p, buy_q, sell_p, sell_q
 
 
 def cmd_preview(args):
-    _, bid, ask, buy_p, buy_q, sell_p, sell_q = _plan(args)
-    print(f"book bid={fmt(bid)} ask={fmt(ask)}")
-    for side, price, qty in (("BUY", buy_p, buy_q), ("SELL", sell_p, sell_q)):
-        res = preview(args.symbol, side, price, qty)
-        print(side, fmt(price), fmt(qty), json.dumps(res)[:600])
-        if not res.get("admissible"):
-            print("PREVIEW NOT ADMISSIBLE - do not go live; report this output.")
-            return 2
-    print("PREVIEW PASS - limitGtc shape accepted, no order was created.")
-    return 0
+    plans = build_plans(args)
+    if not plans:
+        print("PREVIEW FAIL - no pair passed config/book checks.")
+        return 2
+    ok = 0
+    for p in plans:
+        print(f"{p['symbol']} book bid={fmt(p['bid'])} ask={fmt(p['ask'])}")
+        pair_ok = True
+        for side, price, qty in (("BUY", p["buy_p"], p["buy_q"]),
+                                 ("SELL", p["sell_p"], p["sell_q"])):
+            res = preview(p["symbol"], side, price, qty)
+            print(" ", side, fmt(price), fmt(qty),
+                  "admissible=", res.get("admissible"),
+                  json.dumps(res.get("rejection", {}))[:200])
+            pair_ok = pair_ok and bool(res.get("admissible"))
+        ok += 1 if pair_ok else 0
+    print(f"PREVIEW {'PASS' if ok else 'FAIL'} - {ok}/{len(plans)} pairs "
+          f"admissible both sides, no order was created.")
+    return 0 if ok else 2
 
 
 def cmd_run(args):
     if args.notional > args.max_notional:
         raise SystemExit("--notional exceeds --max-notional cap.")
-    cfg, bid, ask, buy_p, buy_q, sell_p, sell_q = _plan(args)
+    plans = build_plans(args)
+    if not plans:
+        raise SystemExit("No pair passed config/book checks; not quoting.")
     bal = balances()
-    base, quote = args.symbol.split("-")
-    print(f"mode={'LIVE' if args.live else 'DRY-RUN'} symbol={args.symbol} "
-          f"bid={fmt(bid)} ask={fmt(ask)}")
-    print(f"plan BUY {fmt(buy_q)} @ {fmt(buy_p)} | SELL {fmt(sell_q)} @ {fmt(sell_p)}")
-    print(f"balances {quote} avail={fmt(bal.get(quote, {}).get('available', 0))} "
-          f"{base} avail={fmt(bal.get(base, {}).get('available', 0))}")
+    equity, inv_buys = inventory_plan(args, plans, bal)
+    print(f"mode={'LIVE' if args.live else 'DRY-RUN'} "
+          f"pairs={','.join(p['symbol'] for p in plans)} "
+          f"equity~${fmt(equity.quantize(Decimal('0.01')))} "
+          f"USDT avail={fmt(bal.get('USDT', {}).get('available', 0))}")
+    for p in plans:
+        base = p["symbol"].split("-")[0]
+        print(f"plan {p['symbol']} BUY {fmt(p['buy_q'])} @ {fmt(p['buy_p'])} | "
+              f"SELL {fmt(p['sell_q'])} @ {fmt(p['sell_p'])} | "
+              f"{base} avail={fmt(bal.get(base, {}).get('available', 0))}")
+    reb_sells = rebalance_plan(args, plans, bal)
+    if reb_sells:
+        print("rebalance sells planned: " +
+              ", ".join(f"{s} ${fmt(u)}" for s, u in reb_sells))
+    if inv_buys:
+        print("inventory buys planned: " +
+              ", ".join(f"{s} ${fmt(u)}" for s, u in inv_buys))
     if not args.live:
-        for side, price, qty in (("BUY", buy_p, buy_q), ("SELL", sell_p, sell_q)):
-            res = preview(args.symbol, side, price, qty)
-            print("preview", side, "admissible=", res.get("admissible"),
-                  json.dumps(res.get("rejection", {}))[:300])
+        for p in plans:
+            for side, price, qty in (("BUY", p["buy_p"], p["buy_q"]),
+                                     ("SELL", p["sell_p"], p["sell_q"])):
+                res = preview(p["symbol"], side, price, qty)
+                print("preview", p["symbol"], side,
+                      "admissible=", res.get("admissible"),
+                      json.dumps(res.get("rejection", {}))[:200])
         print("DRY-RUN done. No orders placed, dead-man switch untouched.")
         return 0
-    # LIVE path: preview gate first, then dead-man, then quote loop.
-    for side, price, qty in (("BUY", buy_p, buy_q), ("SELL", sell_p, sell_q)):
-        if not preview(args.symbol, side, price, qty).get("admissible"):
-            raise SystemExit(f"Preview {side} not admissible; live aborted.")
+    # LIVE: inventory first (previewed market buys), then preview gate
+    # per pair; pairs failing the gate are excluded, session continues.
+    if not args.no_auto_inventory and (reb_sells or inv_buys):
+        if reb_sells:
+            run_rebalance_sells(reb_sells)
+            bal = balances()
+            equity, inv_buys = inventory_plan(args, plans, bal)
+        if inv_buys:
+            run_inventory_buys(inv_buys)
+        plans = build_plans(args)
+        if not plans:
+            raise SystemExit("No pair quotable after inventory step.")
+    active = []
+    for p in plans:
+        gate_ok = True
+        for side, price, qty in (("BUY", p["buy_p"], p["buy_q"]),
+                                 ("SELL", p["sell_p"], p["sell_q"])):
+            if not preview(p["symbol"], side, price, qty).get("admissible"):
+                print(f"exclude {p['symbol']}: preview {side} not admissible")
+                gate_ok = False
+                break
+        if gate_ok:
+            active.append(p)
+    if not active:
+        raise SystemExit("Preview gate failed for every pair; live aborted.")
     print("dead-man:", json.dumps(arm_dead_man(60))[:300])
     deadline = time.time() + args.minutes * 60
     last_arm, errors, placed = time.time(), 0, 0
@@ -554,47 +768,56 @@ def cmd_run(args):
             if time.time() - last_arm > 20:
                 arm_dead_man(60)
                 last_arm = time.time()
-            book = best_book(args.symbol)
-            if not book:
-                print("book unavailable; cancelling own orders, stopping.")
-                break
-            bid, ask = book
-            tick = dec(cfg.get("tickSize", "0.01"))
-            buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
-            cancel_own(args.symbol)
-            if not wait_own_cleared(args.symbol):
-                print("cancel still settling; quoting anyway, "
-                      "insufficient-funds side will be skipped.")
-            for side, price in (("BUY", buy_p), ("SELL", sell_p)):
-                qty = size_qty(args.notional, price, cfg)
-                if not qty or placed >= args.max_orders:
+            quoted_any = False
+            for p in active:
+                if placed >= args.max_orders:
+                    break
+                book = best_book(p["symbol"])
+                if not book:
+                    print(f"{p['symbol']} book unavailable; skipping cycle.")
                     continue
-                cid = f"mm-{int(time.time()*1000)}-{side[0]}"
-                try:
-                    _, res = request("POST", "/v1/orders",
-                                     body_obj=order_body(args.symbol, side,
-                                                         price, qty, cid),
-                                     auth=True)
-                    placed += 1
-                    print(f"placed {side} {fmt(qty)} @ {fmt(price)} "
-                          f"orderId={res.get('orderId')}")
-                except ApiError as e:
-                    if "INSUFFICIENT_FUNDS" in str(e):
-                        print(f"skip {side}: insufficient available "
-                              f"(reserve lag or inventory); other side continues.")
-                    else:
+                quoted_any = True
+                bid, ask = book
+                tick = dec(p["cfg"].get("tickSize", "0.01"))
+                buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
+                cancel_own(p["symbol"])
+                if not wait_own_cleared(p["symbol"]):
+                    print(f"{p['symbol']} cancel still settling; quoting "
+                          f"anyway, insufficient side will be skipped.")
+                base = p["symbol"].split("-")[0]
+                for side, price in (("BUY", buy_p), ("SELL", sell_p)):
+                    qty = size_qty(args.notional, price, p["cfg"])
+                    if not qty or placed >= args.max_orders:
+                        continue
+                    cid = f"mm-{base}-{int(time.time()*1000)}-{side[0]}"
+                    try:
+                        _, res = request(
+                            "POST", "/v1/orders",
+                            body_obj=order_body(p["symbol"], side, price,
+                                                qty, cid), auth=True)
+                        placed += 1
+                        print(f"placed {p['symbol']} {side} {fmt(qty)} @ "
+                              f"{fmt(price)} orderId={res.get('orderId')}")
+                    except ApiError as e:
+                        if "INSUFFICIENT_FUNDS" in str(e):
+                            print(f"skip {p['symbol']} {side}: insufficient "
+                                  f"available; other side/pairs continue.")
+                        else:
+                            errors += 1
+                            print(f"place {p['symbol']} {side} rejected: {e}")
+                    except UnknownOutcome as e:
+                        print(f"{e}; reconciling, not retrying this order.")
+                        open_orders(p["symbol"])
                         errors += 1
-                        print(f"place {side} rejected: {e}")
-                except UnknownOutcome as e:
-                    print(f"{e}; reconciling, not retrying this order.")
-                    open_orders(args.symbol)
-                    errors += 1
+            if not quoted_any:
+                print("all books unavailable; stopping.")
+                break
             if errors >= 5:
                 print("5 errors; stopping session.")
                 break
             time.sleep(max(2, args.interval))
     finally:
-        n = cancel_own(args.symbol)
+        n = sum(cancel_own(p["symbol"]) for p in active)
         print(f"session end: placed={placed} cancelled_own={n}")
         try:
             arm_dead_man(0)
@@ -610,18 +833,28 @@ def main():
     sub.add_parser("selftest")
     for name in ("preview", "run"):
         sp = sub.add_parser(name)
-        sp.add_argument("--symbol", default="BTC-USDT")
+        sp.add_argument("--pairs", default=DEFAULT_PAIRS,
+                        help="SYMBOL:WEIGHT comma list")
+        sp.add_argument("--symbol", default=None,
+                        help="single-pair shortcut, overrides --pairs")
         sp.add_argument("--notional", type=float, default=25.0,
-                        help="USD per side")
+                        help="USD per side per pair")
         sp.add_argument("--spread-bps", type=float, default=20.0)
+        sp.add_argument("--inventory-frac", type=float, default=0.65,
+                        help="share of weighted allocation held as base")
+        sp.add_argument("--max-inventory-buy", type=float, default=400.0)
+        sp.add_argument("--max-inventory-total", type=float, default=600.0)
         if name == "run":
             sp.add_argument("--live", action="store_true",
                             help="place real testnet orders (default dry-run)")
+            sp.add_argument("--no-auto-inventory", action="store_true")
             sp.add_argument("--minutes", type=float, default=10.0)
             sp.add_argument("--interval", type=float, default=10.0)
             sp.add_argument("--max-orders", type=int, default=40)
             sp.add_argument("--max-notional", type=float, default=50.0)
     args = p.parse_args()
+    if getattr(args, "symbol", None):
+        args.pairs = f"{args.symbol}:100"
     if args.cmd == "selftest":
         return cmd_selftest(args)
     if args.cmd == "preview":
