@@ -58,6 +58,14 @@ EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 # Pure Python, standard library only. Points are (x, y) pairs on the curve
 # -x^2 + y^2 = 1 + d x^2 y^2 over GF(q).
 
+try:  # vetted constant-time backend when installed (pip/pkg: cryptography)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey)
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization
+except Exception:  # stdlib-only fallback below; see _scalarmult note
+    _CryptoEd25519PrivateKey = None
+    _crypto_serialization = None
+
 _Q = 2 ** 255 - 19
 _L = 2 ** 252 + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _Q - 2, _Q)) % _Q
@@ -89,12 +97,18 @@ def _edwards(P, Q):
 
 
 def _scalarmult(P, e: int):
+    # Fixed-length ladder: every bit does the same point operations and the
+    # selection is arithmetic, never a secret-dependent branch. Python
+    # big-int arithmetic is still not guaranteed constant-time, so the
+    # cryptography backend above is preferred whenever it is installed;
+    # this fallback only keeps the scripts dependency-free.
     Q = _IDENTITY
-    while e > 0:
-        if e & 1:
-            Q = _edwards(Q, P)
-        P = _edwards(P, P)
-        e >>= 1
+    for i in range(254, -1, -1):
+        Q = _edwards(Q, Q)
+        candidate = _edwards(Q, P)
+        mask = -((e >> i) & 1)
+        Q = (Q[0] ^ ((Q[0] ^ candidate[0]) & mask),
+             Q[1] ^ ((Q[1] ^ candidate[1]) & mask))
     return Q
 
 
@@ -123,12 +137,19 @@ def _clamp(h32: bytes) -> int:
 
 def ed25519_public_key(seed32: bytes) -> bytes:
     """Derive the 32-byte public key from a 32-byte seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(
+            seed32).public_key().public_bytes(
+                _crypto_serialization.Encoding.Raw,
+                _crypto_serialization.PublicFormat.Raw)
     h = hashlib.sha512(seed32).digest()
     return _encode_point(_scalarmult(_B, _clamp(h[:32])))
 
 
 def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
     """Produce the 64-byte Ed25519 signature of message for the given seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(seed32).sign(message)
     h = hashlib.sha512(seed32).digest()
     a = _clamp(h[:32])
     prefix = h[32:]
@@ -275,14 +296,33 @@ _opener = urllib.request.build_opener(_NoRedirect())
 _offset_ms = 0
 
 
+try:
+    MAX_CLOCK_OFFSET_MS = int(os.environ.get(
+        "POLYESTER_MAX_CLOCK_OFFSET_MS", "300000"))
+except ValueError:
+    MAX_CLOCK_OFFSET_MS = 300000
+
+
+def _bounded_offset(server_ms, local_ms) -> int:
+    offset = int(server_ms) - int(local_ms)
+    if abs(offset) > MAX_CLOCK_OFFSET_MS:
+        raise ValueError(f"server clock offset {offset}ms exceeds bound "
+                         f"{MAX_CLOCK_OFFSET_MS}ms")
+    return offset
+
+
 def _fetch_server_offset() -> int:
     sent = int(time.time() * 1000)
     req = urllib.request.Request(API_HOST + "/v1/time",
                                  headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    # No redirects: a time answer must come from the API host itself.
+    with _opener.open(req, timeout=15) as resp:
+        data = json.loads(resp.read(65536).decode("utf-8"))
     received = int(time.time() * 1000)
-    return int(data["serverTimeMs"]) - (sent + received) // 2
+    if not isinstance(data, dict) or not isinstance(
+            data.get("serverTimeMs"), (int, float)):
+        raise ValueError("malformed /v1/time response")
+    return _bounded_offset(data["serverTimeMs"], (sent + received) // 2)
 
 
 def _ensure_offset() -> None:
@@ -297,7 +337,11 @@ def _ensure_offset() -> None:
 
 def signed_request(method: str, path: str, raw_query: str = "",
                    body: bytes = b""):
-    """One signed request; on TIMESTAMP_SKEW, re-sign once with server time."""
+    """One signed request; on TIMESTAMP_SKEW, re-sign once with server time.
+
+    Order creation is the exception: POST /v1/orders is NEVER resent, even
+    on TIMESTAMP_SKEW, because idempotency by clientOrderId is not
+    documented. Its outcome is reported as unknown instead."""
     global _offset_ms
     key_id, seed = load_credentials()
     for attempt in range(2):
@@ -322,8 +366,19 @@ def signed_request(method: str, path: str, raw_query: str = "",
             if problem.get("code") == "TIMESTAMP_SKEW" and attempt == 0:
                 window = problem.get("timestampWindow") or {}
                 if "serverTimeMs" in window:
-                    _offset_ms = int(window["serverTimeMs"]) - int(
-                        time.time() * 1000)
+                    try:
+                        _offset_ms = _bounded_offset(
+                            window["serverTimeMs"], int(time.time() * 1000))
+                    except ValueError:
+                        return e.code, problem
+                    if method == "POST" and path == "/v1/orders":
+                        return e.code, {
+                            "code": "TIMESTAMP_SKEW_ORDER_NOT_RESENT",
+                            "detail": "Order create was NOT resent after "
+                                      "TIMESTAMP_SKEW; outcome unknown. "
+                                      "Check `orders` and `balances` "
+                                      "before placing it again.",
+                            "server": problem}
                     continue  # re-sign once with the corrected clock
             return e.code, problem
     raise RuntimeError("unreachable")

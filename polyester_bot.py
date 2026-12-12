@@ -6,12 +6,18 @@ Safety defaults:
 - `run` is DRY-RUN unless --live is given: preview only, no orders.
 - Live path previews both sides first and aborts if not admissible.
 - Dead-man switch armed (60s, refreshed) before quoting; disarmed only
-  after cancelling own orders. Only orders with clientOrderId prefix
-  "mm-" are ever cancelled.
+  after own orders are CONFIRMED gone (paginated read). If cleanup cannot
+  confirm, the switch stays armed. Only orders with clientOrderId prefix
+  "mm-" are ever cancelled, and a pair is never requoted until its prior
+  own orders are confirmed cleared.
 - Post-only limit GTC both sides, self-trade prevention EXPIRE_MAKER.
 - Hard caps: --max-notional per side, --max-orders, --minutes.
-- A create that times out is NEVER retried; outcome reconciled via reads.
-- Private key read from ~/.bot-private-key (mode 600), never printed.
+- A create that times out is NEVER retried; it is reconciled by
+  clientOrderId and counted toward --max-orders either way.
+- Orderbook sanity: spread, top-5 depth, and midpoint-jump bounds
+  (--max-book-spread-bps / --min-book-depth-usd / --max-mid-jump-bps).
+- Private key read from ~/.bot-private-key only if it is a regular file
+  owned by this user with mode 600 (no symlink), never printed.
   Key ID from env POLYESTER_BOT_KEY_ID. Subaccount-bound key: no
   subaccountId is sent, so the key can only act on its bound subaccount.
 
@@ -82,6 +88,14 @@ EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 # Pure Python, standard library only. Points are (x, y) pairs on the curve
 # -x^2 + y^2 = 1 + d x^2 y^2 over GF(q).
 
+try:  # vetted constant-time backend when installed (pip/pkg: cryptography)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey)
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization
+except Exception:  # stdlib-only fallback below; see _scalarmult note
+    _CryptoEd25519PrivateKey = None
+    _crypto_serialization = None
+
 _Q = 2 ** 255 - 19
 _L = 2 ** 252 + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _Q - 2, _Q)) % _Q
@@ -113,12 +127,18 @@ def _edwards(P, Q):
 
 
 def _scalarmult(P, e: int):
+    # Fixed-length ladder: every bit does the same point operations and the
+    # selection is arithmetic, never a secret-dependent branch. Python
+    # big-int arithmetic is still not guaranteed constant-time, so the
+    # cryptography backend above is preferred whenever it is installed;
+    # this fallback only keeps the scripts dependency-free.
     Q = _IDENTITY
-    while e > 0:
-        if e & 1:
-            Q = _edwards(Q, P)
-        P = _edwards(P, P)
-        e >>= 1
+    for i in range(254, -1, -1):
+        Q = _edwards(Q, Q)
+        candidate = _edwards(Q, P)
+        mask = -((e >> i) & 1)
+        Q = (Q[0] ^ ((Q[0] ^ candidate[0]) & mask),
+             Q[1] ^ ((Q[1] ^ candidate[1]) & mask))
     return Q
 
 
@@ -147,12 +167,19 @@ def _clamp(h32: bytes) -> int:
 
 def ed25519_public_key(seed32: bytes) -> bytes:
     """Derive the 32-byte public key from a 32-byte seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(
+            seed32).public_key().public_bytes(
+                _crypto_serialization.Encoding.Raw,
+                _crypto_serialization.PublicFormat.Raw)
     h = hashlib.sha512(seed32).digest()
     return _encode_point(_scalarmult(_B, _clamp(h[:32])))
 
 
 def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
     """Produce the 64-byte Ed25519 signature of message for the given seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(seed32).sign(message)
     h = hashlib.sha512(seed32).digest()
     a = _clamp(h[:32])
     prefix = h[32:]
@@ -265,6 +292,7 @@ def sign_request(seed32: bytes, key_id: str, method: str, path: str,
 import argparse
 import json
 import os
+import stat
 import sys
 import time
 import urllib.error
@@ -290,6 +318,21 @@ class UnknownOutcome(Exception):
     pass
 
 
+try:
+    MAX_CLOCK_OFFSET_MS = int(os.environ.get(
+        "POLYESTER_MAX_CLOCK_OFFSET_MS", "300000"))
+except ValueError:
+    MAX_CLOCK_OFFSET_MS = 300000
+
+
+def _bounded_offset(server_ms, local_ms):
+    offset = int(server_ms) - int(local_ms)
+    if abs(offset) > MAX_CLOCK_OFFSET_MS:
+        raise ValueError(f"server clock offset {offset}ms exceeds bound "
+                         f"{MAX_CLOCK_OFFSET_MS}ms")
+    return offset
+
+
 def _server_offset():
     global _offset_ms
     if _offset_ms is not None:
@@ -298,11 +341,16 @@ def _server_offset():
         t0 = time.time() * 1000
         req = urllib.request.Request(API_HOST + "/v1/time",
                                      headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read().decode())
+        # No redirects: a time answer must come from the API host itself.
+        with _no_redirect.open(req, timeout=10) as r:
+            data = json.loads(r.read(65536).decode())
         t1 = time.time() * 1000
-        _offset_ms = int(data["serverTimeMs"] - (t0 + t1) / 2)
-    except Exception:
+        if not isinstance(data, dict) or not isinstance(
+                data.get("serverTimeMs"), (int, float)):
+            raise ValueError("malformed /v1/time response")
+        _offset_ms = _bounded_offset(data["serverTimeMs"], (t0 + t1) / 2)
+    except Exception as e:
+        print(f"WARNING: /v1/time unusable ({e}); local clock.", file=sys.stderr)
         _offset_ms = 0
     return _offset_ms
 
@@ -310,8 +358,28 @@ def _server_offset():
 def _bot_seed():
     path = os.path.expanduser(os.environ.get(
         "POLYESTER_BOT_PRIVATE_KEY_FILE", "~/.bot-private-key"))
-    with open(path) as f:
-        raw = bytes.fromhex(f.read().strip())
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))  # FIFO must not block open
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        raise SystemExit(f"Cannot open bot private key file safely: {e}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("Bot private key path is not a regular file.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise SystemExit("Bot private key file is not owned by this user.")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SystemExit(
+                "Bot private key file must be mode 600 "
+                f"(found {oct(stat.S_IMODE(st.st_mode))}); chmod 600 it first.")
+        with os.fdopen(fd, "r") as f:
+            fd = None
+            raw = bytes.fromhex(f.read(4096).strip())
+    finally:
+        if fd is not None:
+            os.close(fd)
     if len(raw) != 32:
         raise SystemExit("Bot private key file must hold 64 hex chars.")
     return raw
@@ -396,16 +464,41 @@ def spot_configs():
     return {p.get("symbol"): p for p in data.get("pairs", [])}
 
 
-def best_book(symbol):
+def best_book(symbol, max_spread_bps=500.0, min_depth_usd=25.0,
+              reference_mid=None, max_mid_jump_bps=1000.0):
+    """Top of book, or None when it fails sanity bounds: positive crossed
+    check, maximum spread, minimum top-5 depth per side, and (when a
+    reference midpoint from this session exists) maximum midpoint jump.
+    A manipulated or spoofed book on an illiquid pair is skipped, never
+    quoted or market-traded against."""
     try:
         _, data = request("GET", f"/v1/orderbook/{symbol}", "depth=5")
     except ApiError:
         return None
     if not data.get("available") or not data.get("bids") or not data.get("asks"):
         return None
-    bid, ask = dec(data["bids"][0][0]), dec(data["asks"][0][0])
+    try:
+        bid, ask = dec(data["bids"][0][0]), dec(data["asks"][0][0])
+        bid_depth = sum(dec(lvl[0]) * dec(lvl[1]) for lvl in data["bids"][:5])
+        ask_depth = sum(dec(lvl[0]) * dec(lvl[1]) for lvl in data["asks"][:5])
+    except Exception:
+        return None
     if bid <= 0 or ask <= bid:
         return None
+    mid = (bid + ask) / 2
+    if (ask - bid) / mid * Decimal(10000) > dec(max_spread_bps):
+        print(f"{symbol} book spread too wide; skipping.")
+        return None
+    if bid_depth < dec(min_depth_usd) or ask_depth < dec(min_depth_usd):
+        print(f"{symbol} book depth too thin "
+              f"(bid ${fmt(bid_depth)} ask ${fmt(ask_depth)}); skipping.")
+        return None
+    if reference_mid and dec(reference_mid) > 0:
+        jump = abs(mid - dec(reference_mid)) / dec(reference_mid)
+        if jump * Decimal(10000) > dec(max_mid_jump_bps):
+            print(f"{symbol} midpoint jump {fmt(jump * 100)}% vs session "
+                  f"reference; skipping.")
+            return None
     return bid, ask
 
 
@@ -426,9 +519,33 @@ def total_bal(bal, asset):
 
 
 def open_orders(symbol):
-    _, data = request("GET", "/v1/orders/open",
-                      f"symbol={symbol}&limit=100", auth=True)
-    return data.get("orders", [])
+    """All open orders for the symbol, paginated. Raises RuntimeError when
+    pagination cannot prove the list is complete (a full page followed by
+    no new orders), so callers never mistake a truncated read for clean."""
+    orders, seen = [], set()
+    offset = 0
+    for _page in range(100):  # hard cap: 10k orders, never loop forever
+        # First page uses the exact known-good query; offset is only
+        # added when a full page proves there may be more.
+        query = f"symbol={symbol}&limit=100" + (
+            f"&offset={offset}" if offset else "")
+        _, data = request("GET", "/v1/orders/open", query, auth=True)
+        page = data.get("orders", [])
+        new = [o for o in page
+               if (o.get("orderId") or o.get("clientOrderId")) not in seen]
+        for o in new:
+            seen.add(o.get("orderId") or o.get("clientOrderId"))
+        orders.extend(new)
+        if len(page) < 100:
+            return orders
+        if not new:
+            raise RuntimeError(
+                f"open-orders pagination for {symbol} made no progress "
+                f"at offset {offset}; list may be incomplete")
+        offset += len(page)
+    raise RuntimeError(
+        f"open-orders pagination for {symbol} exceeded 100 pages; "
+        f"list may be incomplete")
 
 
 def order_body(symbol, side, price, qty, client_id):
@@ -511,24 +628,83 @@ def cancel_order(order):
         print(f"cancel warning: {e}")
 
 
-def cancel_own(symbol):
+def own_orders(symbol):
+    return [o for o in open_orders(symbol)
+            if str(o.get("clientOrderId", "")).startswith("mm-")]
+
+
+def cancel_own(symbol, batches=1):
+    """Cancel own orders; with batches>1 (cleanup) repeat until a complete
+    read shows none left. Returns orders cancel-attempted."""
     n = 0
-    for o in open_orders(symbol):
-        if str(o.get("clientOrderId", "")).startswith("mm-"):
+    for _ in range(batches):
+        own = own_orders(symbol)
+        if not own:
+            return n
+        for o in own:
             cancel_order(o)
             n += 1
+        time.sleep(0.5)
     return n
 
 
 def wait_own_cleared(symbol, timeout_sec=8.0):
     deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        remaining = [o for o in open_orders(symbol)
-                     if str(o.get("clientOrderId", "")).startswith("mm-")]
-        if not remaining:
-            return True
+    while True:
+        try:
+            if not own_orders(symbol):
+                return True
+        except Exception as e:
+            print(f"{symbol} cleared-check failed: {e}")
+            return False
+        if time.time() >= deadline:
+            return False
         time.sleep(0.5)
-    return False
+
+
+def reconcile_unknown(symbol, client_order_id):
+    """After an unknown-outcome create: is the order visible as open?
+    Returns True/False, or None when the read itself failed. Either way
+    the caller counts the order toward its caps."""
+    try:
+        return any(o.get("clientOrderId") == client_order_id
+                   for o in open_orders(symbol))
+    except Exception as e:
+        print(f"reconcile {client_order_id} failed: {e}")
+        return None
+
+
+def cleanup_session(active, placed):
+    """Cancel own orders everywhere; disarm the dead-man switch ONLY when
+    every pair is confirmed clear. Otherwise re-arm it and say so."""
+    n = 0
+    cleared = True
+    for p in active:
+        try:
+            n += cancel_own(p["symbol"], batches=10)
+        except Exception as e:
+            print(f"cleanup cancel {p['symbol']} failed: {e}")
+            cleared = False
+    for p in active:
+        if not wait_own_cleared(p["symbol"]):
+            print(f"cleanup: {p['symbol']} own orders NOT confirmed gone")
+            cleared = False
+    print(f"session end: placed={placed} cancelled_own={n}")
+    if cleared:
+        try:
+            arm_dead_man(0)
+            print("dead-man disarmed after confirmed cleanup.")
+        except Exception as e:
+            print(f"dead-man disarm warning (it expires on its own): {e}")
+    else:
+        try:
+            arm_dead_man(60)
+            print("dead-man LEFT ARMED (60s): residual own orders will be "
+                  "cancelled by the server; verify with `orders`.")
+        except Exception as e:
+            print(f"WARNING: could not re-arm dead-man switch: {e}; "
+                  f"check open orders manually now.")
+    return cleared
 
 
 def build_plans(args):
@@ -543,9 +719,10 @@ def build_plans(args):
         if cfg.get("status") not in ("ENABLED", "POST_ONLY"):
             print(f"skip pair {symbol}: status={cfg.get('status')}")
             continue
-        book = best_book(symbol)
+        book = best_book(symbol, args.max_book_spread_bps,
+                         args.min_book_depth_usd)
         if not book:
-            print(f"skip pair {symbol}: orderbook unavailable/empty")
+            print(f"skip pair {symbol}: orderbook unavailable/empty/unsafe")
             continue
         bid, ask = book
         tick = dec(cfg.get("tickSize", "0.01"))
@@ -628,7 +805,11 @@ def run_rebalance_sells(sells):
             _, res = request("POST", "/v1/orders", body_obj=body, auth=True)
             print(f"rebalance sell {symbol} ~${fmt(usd)} "
                   f"orderId={res.get('orderId')}")
-        except (ApiError, UnknownOutcome) as e:
+        except UnknownOutcome as e:
+            found = reconcile_unknown(symbol, cid)
+            print(f"rebalance {symbol} sell outcome unknown, not retried; "
+                  f"visible as open: {found} ({e})")
+        except ApiError as e:
             print(f"rebalance {symbol} sell failed, not retried: {e}")
         time.sleep(1)
 
@@ -648,7 +829,11 @@ def run_inventory_buys(buys):
             print(f"inventory buy {symbol} up to ${fmt(usd)} "
                   f"orderId={res.get('orderId')}")
             done.append(symbol)
-        except (ApiError, UnknownOutcome) as e:
+        except UnknownOutcome as e:
+            found = reconcile_unknown(symbol, cid)
+            print(f"inventory {symbol} buy outcome unknown, not retried; "
+                  f"visible as open: {found} ({e})")
+        except ApiError as e:
             print(f"inventory {symbol} buy failed, not retried: {e}")
         time.sleep(1)
     return done
@@ -775,7 +960,7 @@ def cmd_run(args):
         raise SystemExit("Preview gate failed for every pair; live aborted.")
     print("dead-man:", json.dumps(arm_dead_man(60))[:300])
     deadline = time.time() + args.minutes * 60
-    last_arm, errors, placed = time.time(), 0, 0
+    last_arm, errors, placed, empty_cycles = time.time(), 0, 0, 0
     try:
         while time.time() < deadline and placed < args.max_orders:
             if time.time() - last_arm > 20:
@@ -785,18 +970,40 @@ def cmd_run(args):
             for p in active:
                 if placed >= args.max_orders:
                     break
-                book = best_book(p["symbol"])
+                book = best_book(p["symbol"], args.max_book_spread_bps,
+                                 args.min_book_depth_usd,
+                                 reference_mid=p.get("mid"),
+                                 max_mid_jump_bps=args.max_mid_jump_bps)
                 if not book:
-                    print(f"{p['symbol']} book unavailable; skipping cycle.")
+                    print(f"{p['symbol']} book unavailable/unsafe; "
+                          f"skipping cycle.")
+                    # A stale midpoint reference must not lock a pair out
+                    # after a legitimate >10% move: reset it after repeated
+                    # rejects; spread/depth bounds still gate the next book.
+                    p["book_rejects"] = p.get("book_rejects", 0) + 1
+                    if p["book_rejects"] >= 5:
+                        p["mid"] = None
+                        p["book_rejects"] = 0
                     continue
                 quoted_any = True
+                p["book_rejects"] = 0
                 bid, ask = book
+                p["mid"] = (bid + ask) / 2
                 tick = dec(p["cfg"].get("tickSize", "0.01"))
                 buy_p, sell_p = quote_prices(bid, ask, tick, args.spread_bps)
-                cancel_own(p["symbol"])
+                try:
+                    cancel_own(p["symbol"])
+                except Exception as e:
+                    print(f"{p['symbol']} cancel read failed: {e}; "
+                          f"skipping requote this cycle.")
+                    errors += 1
+                    continue
                 if not wait_own_cleared(p["symbol"]):
-                    print(f"{p['symbol']} cancel still settling; quoting "
-                          f"anyway, insufficient side will be skipped.")
+                    # Never stack a fresh full-size quote on top of prior
+                    # orders that may still be live.
+                    print(f"{p['symbol']} cancel not confirmed cleared; "
+                          f"skipping requote this cycle.")
+                    continue
                 base = p["symbol"].split("-")[0]
                 for side, price in (("BUY", buy_p), ("SELL", sell_p)):
                     qty = size_qty(args.notional, price, p["cfg"])
@@ -819,24 +1026,29 @@ def cmd_run(args):
                             errors += 1
                             print(f"place {p['symbol']} {side} rejected: {e}")
                     except UnknownOutcome as e:
-                        print(f"{e}; reconciling, not retrying this order.")
-                        open_orders(p["symbol"])
+                        # Possibly accepted: count it toward --max-orders
+                        # whether or not reconciliation can see it yet.
+                        placed += 1
+                        found = reconcile_unknown(p["symbol"], cid)
+                        print(f"{e}; counted toward max-orders, not "
+                              f"retried. Visible as open: {found}")
                         errors += 1
             if not quoted_any:
-                print("all books unavailable; stopping.")
-                break
+                empty_cycles += 1
+                if empty_cycles >= 5:
+                    print("all books unavailable/unsafe for 5 cycles; "
+                          "stopping.")
+                    break
+                print(f"no quotable book this cycle "
+                      f"({empty_cycles}/5); waiting.")
+            else:
+                empty_cycles = 0
             if errors >= 5:
                 print("5 errors; stopping session.")
                 break
             time.sleep(max(2, args.interval))
     finally:
-        n = sum(cancel_own(p["symbol"]) for p in active)
-        print(f"session end: placed={placed} cancelled_own={n}")
-        try:
-            arm_dead_man(0)
-            print("dead-man disarmed after cleanup.")
-        except Exception as e:
-            print(f"dead-man disarm warning (it expires on its own): {e}")
+        cleanup_session(active, placed)
     return 0
 
 
@@ -853,6 +1065,13 @@ def main():
         sp.add_argument("--notional", type=float, default=25.0,
                         help="USD per side per pair")
         sp.add_argument("--spread-bps", type=float, default=20.0)
+        sp.add_argument("--max-book-spread-bps", type=float, default=500.0,
+                        help="skip books wider than this spread")
+        sp.add_argument("--min-book-depth-usd", type=float, default=25.0,
+                        help="minimum top-5 depth per side, in USD")
+        sp.add_argument("--max-mid-jump-bps", type=float, default=1000.0,
+                        help="skip books whose midpoint jumped more than "
+                             "this vs the session reference")
         sp.add_argument("--inventory-frac", type=float, default=0.65,
                         help="share of weighted allocation held as base")
         sp.add_argument("--max-inventory-buy", type=float, default=400.0)

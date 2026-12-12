@@ -70,6 +70,14 @@ EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 # Pure Python, standard library only. Points are (x, y) pairs on the curve
 # -x^2 + y^2 = 1 + d x^2 y^2 over GF(q).
 
+try:  # vetted constant-time backend when installed (pip/pkg: cryptography)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey)
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization
+except Exception:  # stdlib-only fallback below; see _scalarmult note
+    _CryptoEd25519PrivateKey = None
+    _crypto_serialization = None
+
 _Q = 2 ** 255 - 19
 _L = 2 ** 252 + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _Q - 2, _Q)) % _Q
@@ -101,12 +109,18 @@ def _edwards(P, Q):
 
 
 def _scalarmult(P, e: int):
+    # Fixed-length ladder: every bit does the same point operations and the
+    # selection is arithmetic, never a secret-dependent branch. Python
+    # big-int arithmetic is still not guaranteed constant-time, so the
+    # cryptography backend above is preferred whenever it is installed;
+    # this fallback only keeps the scripts dependency-free.
     Q = _IDENTITY
-    while e > 0:
-        if e & 1:
-            Q = _edwards(Q, P)
-        P = _edwards(P, P)
-        e >>= 1
+    for i in range(254, -1, -1):
+        Q = _edwards(Q, Q)
+        candidate = _edwards(Q, P)
+        mask = -((e >> i) & 1)
+        Q = (Q[0] ^ ((Q[0] ^ candidate[0]) & mask),
+             Q[1] ^ ((Q[1] ^ candidate[1]) & mask))
     return Q
 
 
@@ -135,12 +149,19 @@ def _clamp(h32: bytes) -> int:
 
 def ed25519_public_key(seed32: bytes) -> bytes:
     """Derive the 32-byte public key from a 32-byte seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(
+            seed32).public_key().public_bytes(
+                _crypto_serialization.Encoding.Raw,
+                _crypto_serialization.PublicFormat.Raw)
     h = hashlib.sha512(seed32).digest()
     return _encode_point(_scalarmult(_B, _clamp(h[:32])))
 
 
 def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
     """Produce the 64-byte Ed25519 signature of message for the given seed."""
+    if _CryptoEd25519PrivateKey is not None:
+        return _CryptoEd25519PrivateKey.from_private_bytes(seed32).sign(message)
     h = hashlib.sha512(seed32).digest()
     a = _clamp(h[:32])
     prefix = h[32:]
@@ -256,7 +277,8 @@ def main() -> int:
         print("(revoke the old key in Polyester before reusing the slot).")
         return 1
     seed = os.urandom(32)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         os.write(fd, (seed.hex() + "\n").encode("utf-8"))
     finally:

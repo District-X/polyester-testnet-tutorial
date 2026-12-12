@@ -163,8 +163,8 @@ Selama sesi, bot:
 
 1. Melewati gerbang preview dua sisi sebelum order pertama.
 2. Meng-arm dead-man switch 60 detik dan me-refresh-nya selama sesi — kalau proses mati, order terbuka dibatalkan server dalam 60 detik.
-3. Menempatkan order limit post-only dua sisi ($25/sisi, spread 20 bps secara default) dan me-requote tiap ±10 detik dengan membatalkan ordernya sendiri (prefix `mm-`).
-4. Berhenti pada batas menit/jumlah order atau 5 error, lalu membatalkan order sendiri dan men-disarm dead-man switch.
+3. Menempatkan order limit post-only dua sisi ($25/sisi, spread 20 bps secara default) dan me-requote tiap ±10 detik dengan membatalkan ordernya sendiri (prefix `mm-`). Pair tidak di-requote sebelum order lamanya terkonfirmasi hilang, dan orderbook yang spread-nya terlalu lebar, depth-nya terlalu tipis, atau midpoint-nya melompat terlalu jauh dilewati.
+4. Berhenti pada batas menit/jumlah order atau 5 error, lalu membatalkan order sendiri. Dead-man switch hanya di-disarm sesudah order sendiri terkonfirmasi bersih (pembacaan open orders dipaginasi); bila tidak terkonfirmasi, switch dibiarkan ter-arm dan output mengatakannya.
 
 Ctrl+C aman untuk berhenti di tengah: cleanup yang sama tetap dijalankan.
 
@@ -235,6 +235,7 @@ Sesi multi-pair pertama yang terbukti memasang 1.013 order dalam 60 menit dan be
 - `--max-inventory-buy` / `--max-inventory-total` — cap auto-inventory dan auto-rebalance, default `400` / `600`.
 - `--no-auto-inventory` — matikan auto-inventory dan auto-rebalance.
 - `--spread-bps` — spread total dalam basis point, default `20`.
+- `--max-book-spread-bps` / `--min-book-depth-usd` / `--max-mid-jump-bps` — batas kewajaran orderbook: spread maksimum (default `500`), depth top-5 minimum per sisi dalam USD (default `25`), dan lompatan midpoint maksimum terhadap referensi sesi (default `1000`). Book yang melanggar dilewati, tidak di-quote dan tidak di-market-trade.
 - `--minutes` — batas durasi sesi live, default `10`.
 - `--interval` — jeda requote dalam detik, default `10`.
 - `--max-orders` — batas jumlah order per sesi, default `40`.
@@ -250,7 +251,7 @@ Naikkan parameter bertahap sesudah sesi kecil terbukti bersih. Notional besar de
 - **HTTP 403 dari API** — bot dijalankan dari IP datacenter/VPS. Pindahkan ke HP atau koneksi rumahan.
 - **Mengedit key yang salah** — key Main dan key bot punya Key ID berbeda dan izin yang sengaja berbeda. Selalu cocokkan Key ID di layar sebelum mengubah izin.
 - **Sesi berhenti karena 5 error** — baca baris error terakhir di output; penyebab tersering inventaris satu sisi habis. Top-up inventaris atau kecilkan `--notional`.
-- **`skip ... insufficient available` di tengah sesi** — bukan error fatal. Pembatalan order lama di server tidak seketika, jadi saldo order lama bisa masih ter-reserve sesaat saat order pengganti dipasang. Bot menunggu konfirmasi cancel selesai sebelum memasang pengganti, dan bila satu sisi tetap ditolak `INSUFFICIENT_FUNDS`, sisi itu dilewati satu siklus sementara sisi lain tetap quoting. Sesi yang sehat berakhir karena batas menit/jumlah order, bukan karena error ini.
+- **`skip ... insufficient available` di tengah sesi** — bukan error fatal. Pembatalan order lama di server tidak seketika, jadi saldo order lama bisa masih ter-reserve sesaat saat order pengganti dipasang. Bot menunggu konfirmasi cancel selesai sebelum memasang pengganti (bila belum terkonfirmasi, pair dilewati satu siklus — tidak ditumpuk quote baru), dan bila satu sisi tetap ditolak `INSUFFICIENT_FUNDS`, sisi itu dilewati satu siklus sementara sisi lain tetap quoting. Sesi yang sehat berakhir karena batas menit/jumlah order, bukan karena error ini.
 - **`cancel warning: ORDER_ALREADY_TERMINAL`** — jinak. Ordernya keburu fill (atau berakhir) sebelum perintah cancel sampai; itu tanda fill aktif, bukan kerusakan.
 - **Transaksi bot tidak terlihat di Activity** — fill spot tidak tampil di tab Activity. Buka tab **Orders** dengan pemilih akun diarahkan ke subaccount bot; di sanalah riwayat order dan fill bot berada.
 - **Preview SELL tidak admissible saat start** — inventaris aset dasar terlalu tipis untuk satu order jual. Bot menolak start dalam keadaan pincang; seimbangkan inventaris dulu (beli aset dasar secukupnya lewat Langkah 9), baru jalankan sesi.
@@ -263,4 +264,5 @@ Naikkan parameter bertahap sesudah sesi kecil terbukti bersih. Notional besar de
 - Ini testnet: paper asset tidak bernilai uang. Jangan pernah memakai pola ini dengan dana asli tanpa memahami seluruh risikonya.
 - Fee maker menggerus ekuitas sebanding volume; sesi panjang dengan spread rapat mempercepat gerusan itu.
 - Inventaris bisa menumpuk di satu sisi saat harga bergerak satu arah; bot melewati sisi yang kehabisan saldo dan tetap quoting sisi lain, dan menyeimbangkan ulang inventaris di awal sesi berikutnya lewat auto-rebalance. Di tengah sesi tidak ada rebalance — penumpukan satu arah selama sesi panjang tetap mungkin.
+- File private key wajib regular file milik pengguna sendiri dengan mode `600` dan bukan symlink; bot menolak membacanya bila tidak. Penandatanganan memakai backend Ed25519 `cryptography` yang constant-time bila terpasang (`pkg install python-cryptography` di Termux); tanpa itu dipakai fallback Python murni dengan ladder fixed-length yang tidak dijamin constant-time.
 - Private key di HP adalah satu-satunya salinan. Kalau file `~/.bot-private-key` hilang, key harus dicabut di UI dan keypair baru dibuat dari Langkah 3.
