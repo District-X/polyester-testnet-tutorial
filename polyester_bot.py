@@ -328,23 +328,36 @@ def request(method, path, query="", body_obj=None, auth=False, timeout=15):
     body = b"" if body_obj is None else json.dumps(
         body_obj, separators=(",", ":")).encode()
     url = API_HOST + path + (("?" + query) if query else "")
-    headers = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
-    if auth:
-        ts = str(int(time.time() * 1000) + _server_offset())
-        headers.update(sign_request(_bot_seed(), _bot_key_id(), method, path,
-                                    query, body, RECV_WINDOW_MS, ts))
-    req = urllib.request.Request(url, data=body if body else None,
-                                 headers=headers, method=method)
-    try:
-        with _no_redirect.open(req, timeout=timeout) as r:
-            text = r.read().decode(errors="replace")
-            return r.status, json.loads(text) if text else {}
-    except urllib.error.HTTPError as e:
-        raise ApiError(e.code, e.read().decode(errors="replace"))
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        if method != "GET":
-            raise UnknownOutcome(f"{method} {path} outcome unknown: {e}")
-        raise
+    # Transient network resets retry with backoff, re-signed each attempt.
+    # Order creation never retries: its outcome would be unknown.
+    retryable = not (method == "POST" and path == "/v1/orders")
+    attempt = 0
+    while True:
+        attempt += 1
+        headers = {"User-Agent": "Mozilla/5.0",
+                   "Content-Type": "application/json"}
+        if auth:
+            ts = str(int(time.time() * 1000) + _server_offset())
+            headers.update(sign_request(_bot_seed(), _bot_key_id(), method,
+                                        path, query, body, RECV_WINDOW_MS, ts))
+        req = urllib.request.Request(url, data=body if body else None,
+                                     headers=headers, method=method)
+        try:
+            with _no_redirect.open(req, timeout=timeout) as r:
+                text = r.read().decode(errors="replace")
+                return r.status, json.loads(text) if text else {}
+        except urllib.error.HTTPError as e:
+            raise ApiError(e.code, e.read().decode(errors="replace"))
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if retryable and attempt < 4:
+                wait = 2 ** attempt
+                print(f"network error on {method} {path} "
+                      f"(attempt {attempt}/4): {e}; retrying in {wait}s")
+                time.sleep(wait)
+                continue
+            if method != "GET":
+                raise UnknownOutcome(f"{method} {path} outcome unknown: {e}")
+            raise
 
 
 def dec(v):
