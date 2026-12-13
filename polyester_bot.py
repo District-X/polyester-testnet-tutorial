@@ -1052,10 +1052,93 @@ def cmd_run(args):
     return 0
 
 
+
+def _first(d, names):
+    for n in names:
+        if isinstance(d, dict) and d.get(n) not in (None, ""):
+            return d[n]
+    return None
+
+
+def cmd_volume(args):
+    """Executed volume from GET /v1/spot/trades, deduped by
+    symbol+matchId+orderId. Notional from cumQuote when present,
+    else price x qty. Prints one raw trade so field names are
+    verified from the live response, not assumed."""
+    import datetime
+    params = [("limit", "1000")]
+    if args.hours:
+        end = datetime.datetime.now(datetime.timezone.utc)
+        start = end - datetime.timedelta(hours=args.hours)
+        fmt_t = "%Y-%m-%dT%H:%M:%SZ"
+        params.append(("startTime", start.strftime(fmt_t)))
+        params.append(("endTime", end.strftime(fmt_t)))
+    seen, trades, token = set(), [], None
+    while True:
+        q = list(params)
+        if token:
+            q.append(("pageToken", token))
+        query = "&".join(f"{k}={urllib.parse.quote(str(v), safe='')}"
+                         for k, v in q)
+        _, data = request("GET", "/v1/spot/trades", query, auth=True)
+        rows = data if isinstance(data, list) else (
+            data.get("trades") or data.get("items") or
+            data.get("data") or [])
+        for t in rows:
+            key = (str(_first(t, ["symbol", "symbolId"])),
+                   str(_first(t, ["matchId", "match_id"])),
+                   str(_first(t, ["orderId", "order_id"])))
+            if key not in seen:
+                seen.add(key)
+                trades.append(t)
+        token = None if isinstance(data, list) else (
+            data.get("nextPageToken") or data.get("next_page_token"))
+        if not token:
+            break
+    if trades:
+        print("sample raw trade:", json.dumps(trades[0])[:600])
+    per, total, fees, maker, unknown = {}, Decimal(0), Decimal(0), 0, 0
+    for t in trades:
+        symbol = str(_first(t, ["symbol"]) or "UNKNOWN")
+        notional = _first(t, ["cumQuote", "quoteQty", "quoteAmount",
+                              "notional", "quote"])
+        if notional is None:
+            price = _first(t, ["price", "fillPrice", "avgPx", "px"])
+            qty = _first(t, ["qty", "quantity", "fillQty", "baseQty",
+                             "cumQty", "amount"])
+            if price is not None and qty is not None:
+                notional = dec(price) * dec(qty)
+        if notional is None:
+            unknown += 1
+            continue
+        notional = abs(dec(notional))
+        per[symbol] = per.get(symbol, Decimal(0)) + notional
+        total += notional
+        if t.get("isMaker"):
+            maker += 1
+        fee = _first(t, ["fee", "feeAmount"])
+        if fee is not None and str(t.get("feeAsset", "QUOTE")).upper() in (
+                "QUOTE", "USDT", "USDC"):
+            fees += abs(dec(fee))
+    window = f"last {args.hours}h" if args.hours else "all history"
+    print(f"executed volume ({window}): ${fmt(total.quantize(Decimal('0.01')))}"
+          f" across {len(trades)} fills ({maker} maker),"
+          f" quote fees ${fmt(fees.quantize(Decimal('0.0001')))}")
+    for symbol in sorted(per):
+        print(f"  {symbol}: ${fmt(per[symbol].quantize(Decimal('0.01')))}")
+    if unknown:
+        print(f"WARNING: {unknown} fills had no readable notional field;"
+              " send the sample raw trade line above for a fix.")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description="Polyester subaccount MM bot")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("selftest")
+    vp = sub.add_parser("volume")
+    vp.add_argument("--hours", type=float, default=0,
+                    help="window in hours; 0 = all history")
     for name in ("preview", "run"):
         sp = sub.add_parser(name)
         sp.add_argument("--pairs", default=DEFAULT_PAIRS,
@@ -1089,6 +1172,8 @@ def main():
         args.pairs = f"{args.symbol}:100"
     if args.cmd == "selftest":
         return cmd_selftest(args)
+    if args.cmd == "volume":
+        return cmd_volume(args)
     if args.cmd == "preview":
         return cmd_preview(args)
     return cmd_run(args)
